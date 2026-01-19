@@ -7,6 +7,8 @@ import (
 	"time"
 
 	tea "github.com/charmbracelet/bubbletea"
+	"github.com/charmbracelet/harmonica"
+	"github.com/charmbracelet/huh"
 	"github.com/charmbracelet/lipgloss"
 
 	"github.com/charmbracelet/bubbles/filepicker"
@@ -33,6 +35,172 @@ const (
 	componentDemoScreen
 )
 
+// Matrix rain tick message
+type matrixTickMsg time.Time
+
+// Matrix rain column state
+type matrixColumn struct {
+	pos    float64          // Current position (can be fractional for smooth movement)
+	vel    float64          // Current velocity
+	speed  float64          // Target speed
+	length int              // Length of the rain drop trail
+	chars  []rune           // Characters in this column
+	spring harmonica.Spring // Spring for smooth speed changes
+}
+
+// Matrix rain animation
+type matrixRain struct {
+	columns []matrixColumn
+	width   int
+	height  int
+	frame   int
+	chars   []rune // Pool of characters to use
+}
+
+func newMatrixRain(width, height int) *matrixRain {
+	if width < 1 {
+		width = 80
+	}
+	if height < 1 {
+		height = 24
+	}
+
+	// Matrix-style characters (ASCII only for consistent width)
+	chars := []rune("@#$%&*0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ!?<>{}[]|/\\~^")
+
+	columns := make([]matrixColumn, width)
+	for i := range columns {
+		// Create spring for smooth speed changes
+		spring := harmonica.NewSpring(harmonica.FPS(30), 3.0, 0.7)
+
+		// Random initial state with staggered positions
+		speed := 0.3 + float64(i%5)*0.15
+		columns[i] = matrixColumn{
+			pos:    float64(-(i*3 + i%7) % (height + 15)), // Stagger start positions
+			vel:    speed,
+			speed:  speed,
+			length: 5 + (i % 10),
+			chars:  make([]rune, height+20),
+			spring: spring,
+		}
+		// Fill with random chars
+		for j := range columns[i].chars {
+			columns[i].chars[j] = chars[(i*7+j*13)%len(chars)]
+		}
+	}
+
+	return &matrixRain{
+		columns: columns,
+		width:   width,
+		height:  height,
+		frame:   0,
+		chars:   chars,
+	}
+}
+
+func (m *matrixRain) Update() {
+	m.frame++
+
+	for i := range m.columns {
+		col := &m.columns[i]
+
+		// Update velocity with spring physics for smooth speed changes
+		col.vel, _ = col.spring.Update(col.vel, 0, col.speed)
+
+		// Move the column down
+		col.pos += col.vel
+
+		// Reset when off screen
+		if col.pos > float64(m.height+col.length) {
+			col.pos = float64(-col.length)
+			// Vary speed for next drop
+			col.speed = 0.2 + float64((m.frame+i)%7)*0.12
+			col.length = 4 + (m.frame+i)%12
+		}
+
+		// Change characters periodically for that "digital rain" effect
+		if m.frame%3 == 0 {
+			randIdx := (m.frame/3 + i) % len(col.chars)
+			col.chars[randIdx] = m.chars[(m.frame+i+randIdx)%len(m.chars)]
+		}
+	}
+}
+
+func (m *matrixRain) Resize(width, height int) {
+	if width == m.width && height == m.height {
+		return
+	}
+	// Recreate with new dimensions
+	*m = *newMatrixRain(width, height)
+}
+
+func (m *matrixRain) View() string {
+	// Build the matrix rain grid
+	grid := make([][]string, m.height)
+	for y := range grid {
+		grid[y] = make([]string, m.width)
+		for x := range grid[y] {
+			grid[y][x] = " "
+		}
+	}
+
+	// Color definitions for the rain effect - Charm pink/magenta gradient
+	colors := []lipgloss.Style{
+		lipgloss.NewStyle().Foreground(lipgloss.Color("#FFFFFF")).Bold(true), // Head (white)
+		lipgloss.NewStyle().Foreground(lipgloss.Color("#FF06B7")),            // Charm pink
+		lipgloss.NewStyle().Foreground(lipgloss.Color("#DD05A0")),
+		lipgloss.NewStyle().Foreground(lipgloss.Color("#BB048A")),
+		lipgloss.NewStyle().Foreground(lipgloss.Color("#990373")),
+		lipgloss.NewStyle().Foreground(lipgloss.Color("#77025D")),
+		lipgloss.NewStyle().Foreground(lipgloss.Color("#550146")),
+		lipgloss.NewStyle().Foreground(lipgloss.Color("#330130")),
+		lipgloss.NewStyle().Foreground(lipgloss.Color("#220020")), // Dim pink
+	}
+
+	// Render each column
+	for x, col := range m.columns {
+		if x >= m.width {
+			break
+		}
+
+		headPos := int(col.pos)
+
+		for i := 0; i < col.length; i++ {
+			y := headPos - i
+			if y >= 0 && y < m.height {
+				charIdx := (y + m.frame/5) % len(col.chars)
+				char := string(col.chars[charIdx])
+
+				// Color based on position in trail (head is brightest)
+				colorIdx := i
+				if colorIdx >= len(colors) {
+					colorIdx = len(colors) - 1
+				}
+				grid[y][x] = colors[colorIdx].Render(char)
+			}
+		}
+	}
+
+	// Build output string
+	var sb strings.Builder
+	for y := 0; y < m.height; y++ {
+		for x := 0; x < m.width; x++ {
+			sb.WriteString(grid[y][x])
+		}
+		if y < m.height-1 {
+			sb.WriteString("\n")
+		}
+	}
+
+	return sb.String()
+}
+
+func matrixTick() tea.Cmd {
+	return tea.Tick(time.Second/30, func(t time.Time) tea.Msg {
+		return matrixTickMsg(t)
+	})
+}
+
 // Model represents the application state
 type model struct {
 	currentScreen screen
@@ -42,7 +210,8 @@ type model struct {
 	libraries     []library
 	width         int
 	height        int
-	activeDemo    tea.Model // Active component demo
+	activeDemo    tea.Model    // Active component demo
+	matrix        *matrixRain  // Matrix rain background
 }
 
 type library struct {
@@ -729,15 +898,751 @@ func (d keyDemo) View() string {
 	return container.Render(content)
 }
 
+// ========== HUH LIBRARY DEMOS ==========
+
+// Huh Input Demo
+type huhInputDemo struct {
+	input *huh.Input
+	value string
+}
+
+func newHuhInputDemo() tea.Model {
+	d := &huhInputDemo{value: ""}
+	d.input = huh.NewInput().
+		Title("Enter your name").
+		Placeholder("Type here...").
+		Value(&d.value)
+	return d
+}
+
+func (d *huhInputDemo) Init() tea.Cmd {
+	return d.input.Init()
+}
+
+func (d *huhInputDemo) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
+	form, cmd := d.input.Update(msg)
+	if f, ok := form.(*huh.Input); ok {
+		d.input = f
+	}
+	return d, cmd
+}
+
+func (d *huhInputDemo) View() string {
+	container := lipgloss.NewStyle().
+		Border(lipgloss.RoundedBorder()).
+		BorderForeground(lipgloss.Color("#FF06B7")).
+		Padding(2, 4).
+		Width(60)
+
+	content := "Huh Input Component:\n\n"
+	content += d.input.View() + "\n\n"
+	content += fmt.Sprintf("Current value: %q\n\n", d.value)
+	content += "Type to enter text, Enter to submit"
+
+	return container.Render(content)
+}
+
+// Huh Text Demo (multi-line)
+type huhTextDemo struct {
+	text  *huh.Text
+	value string
+}
+
+func newHuhTextDemo() tea.Model {
+	d := &huhTextDemo{value: ""}
+	d.text = huh.NewText().
+		Title("Enter a description").
+		Placeholder("Write something...").
+		Value(&d.value)
+	return d
+}
+
+func (d *huhTextDemo) Init() tea.Cmd {
+	return d.text.Init()
+}
+
+func (d *huhTextDemo) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
+	form, cmd := d.text.Update(msg)
+	if f, ok := form.(*huh.Text); ok {
+		d.text = f
+	}
+	return d, cmd
+}
+
+func (d *huhTextDemo) View() string {
+	container := lipgloss.NewStyle().
+		Border(lipgloss.RoundedBorder()).
+		BorderForeground(lipgloss.Color("#FF06B7")).
+		Padding(2, 4).
+		Width(60)
+
+	content := "Huh Text Component (Multi-line):\n\n"
+	content += d.text.View() + "\n\n"
+	lines := strings.Count(d.value, "\n") + 1
+	if d.value == "" {
+		lines = 0
+	}
+	content += fmt.Sprintf("Lines: %d\n\n", lines)
+	content += "Multi-line text editing with Ctrl+J for newline"
+
+	return container.Render(content)
+}
+
+// Huh Select Demo
+type huhSelectDemo struct {
+	sel      *huh.Select[string]
+	selected string
+}
+
+func newHuhSelectDemo() tea.Model {
+	d := &huhSelectDemo{selected: ""}
+	d.sel = huh.NewSelect[string]().
+		Title("Choose your favorite fruit").
+		Options(
+			huh.NewOption("Apple", "apple"),
+			huh.NewOption("Banana", "banana"),
+			huh.NewOption("Cherry", "cherry"),
+			huh.NewOption("Dragon Fruit", "dragonfruit"),
+			huh.NewOption("Elderberry", "elderberry"),
+		).
+		Value(&d.selected)
+	return d
+}
+
+func (d *huhSelectDemo) Init() tea.Cmd {
+	return d.sel.Init()
+}
+
+func (d *huhSelectDemo) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
+	form, cmd := d.sel.Update(msg)
+	if f, ok := form.(*huh.Select[string]); ok {
+		d.sel = f
+	}
+	return d, cmd
+}
+
+func (d *huhSelectDemo) View() string {
+	container := lipgloss.NewStyle().
+		Border(lipgloss.RoundedBorder()).
+		BorderForeground(lipgloss.Color("#FF06B7")).
+		Padding(2, 4).
+		Width(60)
+
+	content := "Huh Select Component:\n\n"
+	content += d.sel.View() + "\n\n"
+	if d.selected != "" {
+		content += fmt.Sprintf("Selected: %s\n\n", d.selected)
+	}
+	content += "↑/↓: navigate • Enter: select"
+
+	return container.Render(content)
+}
+
+// Huh MultiSelect Demo
+type huhMultiSelectDemo struct {
+	multiSel *huh.MultiSelect[string]
+	selected []string
+}
+
+func newHuhMultiSelectDemo() tea.Model {
+	d := &huhMultiSelectDemo{selected: []string{}}
+	d.multiSel = huh.NewMultiSelect[string]().
+		Title("Select your toppings").
+		Options(
+			huh.NewOption("Cheese", "cheese"),
+			huh.NewOption("Pepperoni", "pepperoni"),
+			huh.NewOption("Mushrooms", "mushrooms"),
+			huh.NewOption("Olives", "olives"),
+			huh.NewOption("Onions", "onions"),
+			huh.NewOption("Peppers", "peppers"),
+		).
+		Value(&d.selected)
+	return d
+}
+
+func (d *huhMultiSelectDemo) Init() tea.Cmd {
+	return d.multiSel.Init()
+}
+
+func (d *huhMultiSelectDemo) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
+	form, cmd := d.multiSel.Update(msg)
+	if f, ok := form.(*huh.MultiSelect[string]); ok {
+		d.multiSel = f
+	}
+	return d, cmd
+}
+
+func (d *huhMultiSelectDemo) View() string {
+	container := lipgloss.NewStyle().
+		Border(lipgloss.RoundedBorder()).
+		BorderForeground(lipgloss.Color("#FF06B7")).
+		Padding(2, 4).
+		Width(60)
+
+	content := "Huh MultiSelect Component:\n\n"
+	content += d.multiSel.View() + "\n\n"
+	if len(d.selected) > 0 {
+		content += fmt.Sprintf("Selected: %v\n\n", d.selected)
+	}
+	content += "↑/↓: navigate • Space: toggle • Enter: confirm"
+
+	return container.Render(content)
+}
+
+// Huh Confirm Demo
+type huhConfirmDemo struct {
+	confirm   *huh.Confirm
+	confirmed bool
+}
+
+func newHuhConfirmDemo() tea.Model {
+	d := &huhConfirmDemo{confirmed: false}
+	d.confirm = huh.NewConfirm().
+		Title("Do you want to continue?").
+		Affirmative("Yes!").
+		Negative("No").
+		Value(&d.confirmed)
+	return d
+}
+
+func (d *huhConfirmDemo) Init() tea.Cmd {
+	return d.confirm.Init()
+}
+
+func (d *huhConfirmDemo) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
+	form, cmd := d.confirm.Update(msg)
+	if f, ok := form.(*huh.Confirm); ok {
+		d.confirm = f
+	}
+	return d, cmd
+}
+
+func (d *huhConfirmDemo) View() string {
+	container := lipgloss.NewStyle().
+		Border(lipgloss.RoundedBorder()).
+		BorderForeground(lipgloss.Color("#FF06B7")).
+		Padding(2, 4).
+		Width(60)
+
+	content := "Huh Confirm Component:\n\n"
+	content += d.confirm.View() + "\n\n"
+	content += fmt.Sprintf("Current answer: %v\n\n", d.confirmed)
+	content += "←/→ or y/n: toggle • Enter: confirm"
+
+	return container.Render(content)
+}
+
+// ========== BUBBLE TEA INTERACTIVE DEMOS ==========
+
+// Counter Demo (replaces Basic Example)
+type counterDemo struct {
+	count int
+}
+
+func newCounterDemo() tea.Model {
+	return counterDemo{count: 0}
+}
+
+func (d counterDemo) Init() tea.Cmd {
+	return nil
+}
+
+func (d counterDemo) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
+	switch msg := msg.(type) {
+	case tea.KeyMsg:
+		switch msg.String() {
+		case "+", "=":
+			d.count++
+		case "-", "_":
+			d.count--
+		case "r":
+			d.count = 0
+		}
+	}
+	return d, nil
+}
+
+func (d counterDemo) View() string {
+	container := lipgloss.NewStyle().
+		Border(lipgloss.RoundedBorder()).
+		BorderForeground(lipgloss.Color("#FF06B7")).
+		Padding(2, 4).
+		Width(60)
+
+	countStyle := lipgloss.NewStyle().
+		Bold(true).
+		Foreground(lipgloss.Color("#00FF00"))
+
+	content := "Bubble Tea Counter Demo:\n\n"
+	content += "The Elm Architecture in action!\n\n"
+	content += "Count: " + countStyle.Render(fmt.Sprintf("%d", d.count)) + "\n\n"
+	content += "+/-: increment/decrement • r: reset"
+
+	return container.Render(content)
+}
+
+// BT List Demo (replaces List Navigation)
+type btListItem struct {
+	title, desc string
+	selected    bool
+}
+
+func (i btListItem) Title() string       { return i.title }
+func (i btListItem) Description() string { return i.desc }
+func (i btListItem) FilterValue() string { return i.title }
+
+type btListDemo struct {
+	list     list.Model
+	selected string
+}
+
+func newBTListDemo() tea.Model {
+	items := []list.Item{
+		btListItem{title: "Option 1", desc: "First option"},
+		btListItem{title: "Option 2", desc: "Second option"},
+		btListItem{title: "Option 3", desc: "Third option"},
+		btListItem{title: "Option 4", desc: "Fourth option"},
+		btListItem{title: "Option 5", desc: "Fifth option"},
+	}
+
+	delegate := list.NewDefaultDelegate()
+	delegate.Styles.SelectedTitle = delegate.Styles.SelectedTitle.Foreground(lipgloss.Color("#FF06B7"))
+	delegate.Styles.SelectedDesc = delegate.Styles.SelectedDesc.Foreground(lipgloss.Color("#FF06B7"))
+
+	l := list.New(items, delegate, 50, 12)
+	l.Title = "Navigate & Select"
+	l.SetShowStatusBar(false)
+	l.Styles.Title = l.Styles.Title.Foreground(lipgloss.Color("#FF06B7")).Bold(true)
+
+	return btListDemo{list: l, selected: ""}
+}
+
+func (d btListDemo) Init() tea.Cmd {
+	return nil
+}
+
+func (d btListDemo) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
+	switch msg := msg.(type) {
+	case tea.KeyMsg:
+		if msg.String() == "enter" {
+			if item, ok := d.list.SelectedItem().(btListItem); ok {
+				d.selected = item.title
+			}
+		}
+	}
+
+	var cmd tea.Cmd
+	d.list, cmd = d.list.Update(msg)
+	return d, cmd
+}
+
+func (d btListDemo) View() string {
+	container := lipgloss.NewStyle().
+		Border(lipgloss.RoundedBorder()).
+		BorderForeground(lipgloss.Color("#FF06B7")).
+		Padding(1, 2)
+
+	content := d.list.View()
+	if d.selected != "" {
+		content += "\n\n" + lipgloss.NewStyle().
+			Foreground(lipgloss.Color("#00FF00")).
+			Bold(true).
+			Render(fmt.Sprintf("Selected: %s", d.selected))
+	}
+
+	return container.Render(content)
+}
+
+// BT TextInput Demo (replaces Text Input)
+type btTextInputDemo struct {
+	textInput textinput.Model
+	submitted string
+}
+
+func newBTTextInputDemo() tea.Model {
+	ti := textinput.New()
+	ti.Placeholder = "Enter your message..."
+	ti.Focus()
+	ti.CharLimit = 100
+	ti.Width = 40
+
+	return btTextInputDemo{textInput: ti, submitted: ""}
+}
+
+func (d btTextInputDemo) Init() tea.Cmd {
+	return textinput.Blink
+}
+
+func (d btTextInputDemo) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
+	switch msg := msg.(type) {
+	case tea.KeyMsg:
+		if msg.String() == "enter" && d.textInput.Value() != "" {
+			d.submitted = d.textInput.Value()
+			d.textInput.SetValue("")
+		}
+	}
+
+	var cmd tea.Cmd
+	d.textInput, cmd = d.textInput.Update(msg)
+	return d, cmd
+}
+
+func (d btTextInputDemo) View() string {
+	container := lipgloss.NewStyle().
+		Border(lipgloss.RoundedBorder()).
+		BorderForeground(lipgloss.Color("#FF06B7")).
+		Padding(2, 4).
+		Width(60)
+
+	content := "Bubble Tea Text Input Demo:\n\n"
+	content += d.textInput.View() + "\n\n"
+
+	if d.submitted != "" {
+		content += lipgloss.NewStyle().
+			Foreground(lipgloss.Color("#00FF00")).
+			Render(fmt.Sprintf("Last submitted: %q", d.submitted)) + "\n\n"
+	}
+
+	content += "Type and press Enter to submit"
+
+	return container.Render(content)
+}
+
+// ========== LIP GLOSS INTERACTIVE DEMOS ==========
+
+// LG Basic Style Demo
+type lgBasicStyleDemo struct {
+	styleIndex int
+	styles     []string
+}
+
+func newLGBasicStyleDemo() tea.Model {
+	return lgBasicStyleDemo{
+		styleIndex: 0,
+		styles:     []string{"bold", "italic", "underline", "strikethrough", "combined"},
+	}
+}
+
+func (d lgBasicStyleDemo) Init() tea.Cmd {
+	return nil
+}
+
+func (d lgBasicStyleDemo) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
+	switch msg := msg.(type) {
+	case tea.KeyMsg:
+		switch msg.String() {
+		case "1":
+			d.styleIndex = 0
+		case "2":
+			d.styleIndex = 1
+		case "3":
+			d.styleIndex = 2
+		case "4":
+			d.styleIndex = 3
+		case "5":
+			d.styleIndex = 4
+		case "left", "h":
+			d.styleIndex = (d.styleIndex - 1 + len(d.styles)) % len(d.styles)
+		case "right", "l":
+			d.styleIndex = (d.styleIndex + 1) % len(d.styles)
+		}
+	}
+	return d, nil
+}
+
+func (d lgBasicStyleDemo) View() string {
+	container := lipgloss.NewStyle().
+		Border(lipgloss.RoundedBorder()).
+		BorderForeground(lipgloss.Color("#FF06B7")).
+		Padding(2, 4).
+		Width(60)
+
+	var styledText string
+	sampleText := "Hello, Lip Gloss!"
+
+	switch d.styles[d.styleIndex] {
+	case "bold":
+		styledText = lipgloss.NewStyle().Bold(true).Render(sampleText)
+	case "italic":
+		styledText = lipgloss.NewStyle().Italic(true).Render(sampleText)
+	case "underline":
+		styledText = lipgloss.NewStyle().Underline(true).Render(sampleText)
+	case "strikethrough":
+		styledText = lipgloss.NewStyle().Strikethrough(true).Render(sampleText)
+	case "combined":
+		styledText = lipgloss.NewStyle().
+			Bold(true).
+			Italic(true).
+			Foreground(lipgloss.Color("#FF06B7")).
+			Background(lipgloss.Color("#1a1a1a")).
+			Padding(0, 2).
+			Render(sampleText)
+	}
+
+	content := "Lip Gloss Basic Styling:\n\n"
+	content += fmt.Sprintf("Current style: %s\n\n", d.styles[d.styleIndex])
+	content += styledText + "\n\n"
+	content += "1-5 or ←/→: switch styles"
+
+	return container.Render(content)
+}
+
+// LG Layout Demo
+type lgLayoutDemo struct {
+	layoutIndex int
+	layouts     []string
+}
+
+func newLGLayoutDemo() tea.Model {
+	return lgLayoutDemo{
+		layoutIndex: 0,
+		layouts:     []string{"horizontal", "vertical", "grid"},
+	}
+}
+
+func (d lgLayoutDemo) Init() tea.Cmd {
+	return nil
+}
+
+func (d lgLayoutDemo) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
+	switch msg := msg.(type) {
+	case tea.KeyMsg:
+		switch msg.String() {
+		case "1":
+			d.layoutIndex = 0
+		case "2":
+			d.layoutIndex = 1
+		case "3":
+			d.layoutIndex = 2
+		case "left", "h":
+			d.layoutIndex = (d.layoutIndex - 1 + len(d.layouts)) % len(d.layouts)
+		case "right", "l":
+			d.layoutIndex = (d.layoutIndex + 1) % len(d.layouts)
+		}
+	}
+	return d, nil
+}
+
+func (d lgLayoutDemo) View() string {
+	container := lipgloss.NewStyle().
+		Border(lipgloss.RoundedBorder()).
+		BorderForeground(lipgloss.Color("#FF06B7")).
+		Padding(2, 4).
+		Width(60)
+
+	boxStyle := func(color string) lipgloss.Style {
+		return lipgloss.NewStyle().
+			Border(lipgloss.RoundedBorder()).
+			BorderForeground(lipgloss.Color(color)).
+			Padding(1, 2).
+			Width(12).
+			AlignHorizontal(lipgloss.Center)
+	}
+
+	box1 := boxStyle("#FF06B7").Render("Box 1")
+	box2 := boxStyle("#00FF00").Render("Box 2")
+	box3 := boxStyle("#0088FF").Render("Box 3")
+
+	var layoutView string
+
+	switch d.layouts[d.layoutIndex] {
+	case "horizontal":
+		layoutView = lipgloss.JoinHorizontal(lipgloss.Center, box1, " ", box2, " ", box3)
+	case "vertical":
+		layoutView = lipgloss.JoinVertical(lipgloss.Center, box1, box2, box3)
+	case "grid":
+		row1 := lipgloss.JoinHorizontal(lipgloss.Center, box1, " ", box2)
+		layoutView = lipgloss.JoinVertical(lipgloss.Center, row1, box3)
+	}
+
+	content := "Lip Gloss Layouts:\n\n"
+	content += fmt.Sprintf("Current layout: %s\n\n", d.layouts[d.layoutIndex])
+	content += layoutView + "\n\n"
+	content += "1-3 or ←/→: switch layouts"
+
+	return container.Render(content)
+}
+
+// LG Border Demo
+type lgBorderDemo struct {
+	borderIndex int
+	borders     []struct {
+		name   string
+		border lipgloss.Border
+	}
+}
+
+func newLGBorderDemo() tea.Model {
+	return lgBorderDemo{
+		borderIndex: 0,
+		borders: []struct {
+			name   string
+			border lipgloss.Border
+		}{
+			{"Normal", lipgloss.NormalBorder()},
+			{"Rounded", lipgloss.RoundedBorder()},
+			{"Thick", lipgloss.ThickBorder()},
+			{"Double", lipgloss.DoubleBorder()},
+			{"Hidden", lipgloss.HiddenBorder()},
+		},
+	}
+}
+
+func (d lgBorderDemo) Init() tea.Cmd {
+	return nil
+}
+
+func (d lgBorderDemo) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
+	switch msg := msg.(type) {
+	case tea.KeyMsg:
+		switch msg.String() {
+		case "up", "k":
+			d.borderIndex = (d.borderIndex - 1 + len(d.borders)) % len(d.borders)
+		case "down", "j":
+			d.borderIndex = (d.borderIndex + 1) % len(d.borders)
+		case "1":
+			d.borderIndex = 0
+		case "2":
+			d.borderIndex = 1
+		case "3":
+			d.borderIndex = 2
+		case "4":
+			d.borderIndex = 3
+		case "5":
+			d.borderIndex = 4
+		}
+	}
+	return d, nil
+}
+
+func (d lgBorderDemo) View() string {
+	container := lipgloss.NewStyle().
+		Border(lipgloss.RoundedBorder()).
+		BorderForeground(lipgloss.Color("#FF06B7")).
+		Padding(2, 4).
+		Width(60)
+
+	currentBorder := d.borders[d.borderIndex]
+	borderedBox := lipgloss.NewStyle().
+		Border(currentBorder.border).
+		BorderForeground(lipgloss.Color("#00FF00")).
+		Padding(1, 3).
+		Render("Sample bordered content")
+
+	content := "Lip Gloss Border Styles:\n\n"
+	content += fmt.Sprintf("Current: %s\n\n", currentBorder.name)
+	content += borderedBox + "\n\n"
+
+	// Show all borders as reference
+	content += "All borders:\n"
+	for i, b := range d.borders {
+		indicator := "  "
+		if i == d.borderIndex {
+			indicator = "→ "
+		}
+		content += fmt.Sprintf("%s%d. %s\n", indicator, i+1, b.name)
+	}
+	content += "\n↑/↓ or 1-5: cycle borders"
+
+	return container.Render(content)
+}
+
+// LG Color Demo
+type lgColorDemo struct {
+	colorIndex int
+	colors     []struct {
+		name string
+		fg   string
+		bg   string
+	}
+}
+
+func newLGColorDemo() tea.Model {
+	return lgColorDemo{
+		colorIndex: 0,
+		colors: []struct {
+			name string
+			fg   string
+			bg   string
+		}{
+			{"Pink on Dark", "#FF06B7", "#1a1a1a"},
+			{"Green on Black", "#00FF00", "#000000"},
+			{"Blue on White", "#0066FF", "#FFFFFF"},
+			{"Yellow on Purple", "#FFFF00", "#660066"},
+			{"Cyan on Navy", "#00FFFF", "#000066"},
+			{"Orange on Brown", "#FF8800", "#332211"},
+		},
+	}
+}
+
+func (d lgColorDemo) Init() tea.Cmd {
+	return nil
+}
+
+func (d lgColorDemo) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
+	switch msg := msg.(type) {
+	case tea.KeyMsg:
+		switch msg.String() {
+		case "up", "k":
+			d.colorIndex = (d.colorIndex - 1 + len(d.colors)) % len(d.colors)
+		case "down", "j":
+			d.colorIndex = (d.colorIndex + 1) % len(d.colors)
+		case "left", "h":
+			d.colorIndex = (d.colorIndex - 1 + len(d.colors)) % len(d.colors)
+		case "right", "l":
+			d.colorIndex = (d.colorIndex + 1) % len(d.colors)
+		}
+	}
+	return d, nil
+}
+
+func (d lgColorDemo) View() string {
+	container := lipgloss.NewStyle().
+		Border(lipgloss.RoundedBorder()).
+		BorderForeground(lipgloss.Color("#FF06B7")).
+		Padding(2, 4).
+		Width(60)
+
+	currentColor := d.colors[d.colorIndex]
+	coloredBox := lipgloss.NewStyle().
+		Foreground(lipgloss.Color(currentColor.fg)).
+		Background(lipgloss.Color(currentColor.bg)).
+		Padding(1, 3).
+		Bold(true).
+		Render("Colored Text Sample")
+
+	content := "Lip Gloss Colors:\n\n"
+	content += fmt.Sprintf("Theme: %s\n", currentColor.name)
+	content += fmt.Sprintf("FG: %s  BG: %s\n\n", currentColor.fg, currentColor.bg)
+	content += coloredBox + "\n\n"
+
+	// Color palette preview
+	content += "All themes:\n"
+	for i, c := range d.colors {
+		indicator := "  "
+		if i == d.colorIndex {
+			indicator = "→ "
+		}
+		preview := lipgloss.NewStyle().
+			Foreground(lipgloss.Color(c.fg)).
+			Background(lipgloss.Color(c.bg)).
+			Render("  ")
+		content += fmt.Sprintf("%s%s %s\n", indicator, preview, c.name)
+	}
+	content += "\n↑/↓ or ←/→: cycle colors"
+
+	return container.Render(content)
+}
+
 // Initialize the libraries and components
 func initLibraries() []library {
 	return []library{
 		{
 			name: "Bubble Tea",
 			components: []component{
-				{name: "Basic Example", description: "Simple counter application", demoFunc: nil},
-				{name: "List Navigation", description: "Navigate through items", demoFunc: nil},
-				{name: "Text Input", description: "Handle user input", demoFunc: nil},
+				{name: "Counter", description: "Simple counter (+/- to change)", demoFunc: newCounterDemo},
+				{name: "List Navigation", description: "Navigate and select items", demoFunc: newBTListDemo},
+				{name: "Text Input", description: "Interactive text input", demoFunc: newBTTextInputDemo},
 			},
 		},
 		{
@@ -747,8 +1652,8 @@ func initLibraries() []library {
 				{name: "Text Input", description: "Single-line text input field", demoFunc: newTextInputDemo},
 				{name: "Text Area", description: "Multi-line text input", demoFunc: newTextAreaDemo},
 				{name: "List", description: "Interactive list component", demoFunc: newListDemo},
-				{name: "Table", description: "Display tabular data", demoFunc: newTableDemo},
-				{name: "Progress", description: "Progress bar indicator", demoFunc: newProgressDemo},
+				{name: "Table", description: "Display tabular data (↑/↓ to navigate)", demoFunc: newTableDemo},
+				{name: "Progress", description: "Progress bar indicator (+/- to adjust)", demoFunc: newProgressDemo},
 				{name: "Paginator", description: "Pagination controls", demoFunc: newPaginatorDemo},
 				{name: "Viewport", description: "Scrollable content area", demoFunc: newViewportDemo},
 				{name: "File Picker", description: "Navigate and select files", demoFunc: newFilePickerDemo},
@@ -761,10 +1666,20 @@ func initLibraries() []library {
 		{
 			name: "Lip Gloss",
 			components: []component{
-				{name: "Basic Styling", description: "Apply colors and borders", demoFunc: nil},
-				{name: "Layouts", description: "Horizontal and vertical layouts", demoFunc: nil},
-				{name: "Borders", description: "Different border styles", demoFunc: nil},
-				{name: "Colors", description: "Color palette examples", demoFunc: nil},
+				{name: "Basic Styling", description: "Toggle style variants (1-5 or ←/→)", demoFunc: newLGBasicStyleDemo},
+				{name: "Layouts", description: "Switch layout arrangements (1-3 or ←/→)", demoFunc: newLGLayoutDemo},
+				{name: "Borders", description: "Cycle border styles (↑/↓ or 1-5)", demoFunc: newLGBorderDemo},
+				{name: "Colors", description: "Interactive color cycler (↑/↓/←/→)", demoFunc: newLGColorDemo},
+			},
+		},
+		{
+			name: "Huh",
+			components: []component{
+				{name: "Input", description: "Single-line text input with validation", demoFunc: newHuhInputDemo},
+				{name: "Text", description: "Multi-line text input", demoFunc: newHuhTextDemo},
+				{name: "Select", description: "Single selection from list (↑/↓ + Enter)", demoFunc: newHuhSelectDemo},
+				{name: "MultiSelect", description: "Multiple selections (Space to toggle)", demoFunc: newHuhMultiSelectDemo},
+				{name: "Confirm", description: "Yes/No prompt (←/→ or y/n)", demoFunc: newHuhConfirmDemo},
 			},
 		},
 	}
@@ -775,21 +1690,31 @@ func initialModel() model {
 		currentScreen: landingScreen,
 		cursor:        0,
 		libraries:     initLibraries(),
+		matrix:        newMatrixRain(80, 24), // Will be resized on first WindowSizeMsg
 	}
 }
 
 func (m model) Init() tea.Cmd {
+	cmds := []tea.Cmd{matrixTick()}
 	if m.activeDemo != nil {
-		return m.activeDemo.Init()
+		cmds = append(cmds, m.activeDemo.Init())
 	}
-	return nil
+	return tea.Batch(cmds...)
 }
 
 func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	switch msg := msg.(type) {
+	case matrixTickMsg:
+		// Update matrix rain animation on all screens
+		m.matrix.Update()
+		return m, matrixTick()
+
 	case tea.WindowSizeMsg:
 		m.width = msg.Width
 		m.height = msg.Height
+
+		// Resize matrix rain to fill the screen
+		m.matrix.Resize(msg.Width, msg.Height)
 
 		// Propagate to active demo
 		if m.activeDemo != nil {
@@ -895,149 +1820,196 @@ func (m model) View() string {
 }
 
 func (m model) renderLandingScreen() string {
-	// Styles
+	// Styles for the content box - Charm pink theme
+	boxStyle := lipgloss.NewStyle().
+		Border(lipgloss.DoubleBorder()).
+		BorderForeground(lipgloss.Color("#FF06B7")).
+		Background(lipgloss.Color("#0a0a0a")).
+		Padding(1, 2)
+
 	titleStyle := lipgloss.NewStyle().
 		Bold(true).
-		Foreground(lipgloss.Color("#FF06B7")).
-		Background(lipgloss.Color("#1a1a1a")).
-		Padding(1, 2).
-		MarginBottom(2)
+		Foreground(lipgloss.Color("#FF06B7"))
+
+	subtitleStyle := lipgloss.NewStyle().
+		Foreground(lipgloss.Color("#DD05A0"))
 
 	itemStyle := lipgloss.NewStyle().
-		PaddingLeft(2)
+		Foreground(lipgloss.Color("#CC0499"))
 
 	selectedStyle := lipgloss.NewStyle().
-		Foreground(lipgloss.Color("#FF06B7")).
-		Bold(true).
-		PaddingLeft(2)
+		Foreground(lipgloss.Color("#FFFFFF")).
+		Background(lipgloss.Color("#660055")).
+		Bold(true)
 
 	helpStyle := lipgloss.NewStyle().
-		Foreground(lipgloss.Color("#626262")).
-		MarginTop(2)
+		Foreground(lipgloss.Color("#77025D"))
 
-	// Build the view
-	var s string
-	s += titleStyle.Render("🎨 Charm Library Explorer")
-	s += "\n\n"
-	s += lipgloss.NewStyle().Bold(true).Render("Select a library to explore:")
-	s += "\n\n"
+	// Build the content
+	var content strings.Builder
+
+	content.WriteString(titleStyle.Render("  ╔═══════════════════════════════════╗"))
+	content.WriteString("\n")
+	content.WriteString(titleStyle.Render("  ║    CHARM LIBRARY EXPLORER         ║"))
+	content.WriteString("\n")
+	content.WriteString(titleStyle.Render("  ╚═══════════════════════════════════╝"))
+	content.WriteString("\n\n")
+	content.WriteString(subtitleStyle.Render("      Select a library to explore:"))
+	content.WriteString("\n\n")
 
 	for i, lib := range m.libraries {
-		cursor := " "
-		style := itemStyle
 		if m.cursor == i {
-			cursor = "→"
-			style = selectedStyle
+			content.WriteString(selectedStyle.Render(fmt.Sprintf("  ▶ %-34s", lib.name)))
+		} else {
+			content.WriteString(itemStyle.Render(fmt.Sprintf("    %-34s", lib.name)))
 		}
-		s += fmt.Sprintf("%s %s\n", cursor, style.Render(lib.name))
+		content.WriteString("\n")
 	}
 
-	s += "\n"
-	s += helpStyle.Render("↑/↓: navigate • enter: select • q: quit")
+	content.WriteString("\n")
+	content.WriteString(helpStyle.Render("  ↑/↓: navigate • enter: select • q: quit"))
 
-	return lipgloss.NewStyle().
-		Width(m.width).
-		Height(m.height).
-		AlignHorizontal(lipgloss.Center).
-		AlignVertical(lipgloss.Center).
-		Render(s)
+	contentBox := boxStyle.Render(content.String())
+	return m.renderWithMatrixBackground(contentBox)
+}
+
+// Helper function to render content box with matrix rain background
+func (m model) renderWithMatrixBackground(contentBox string) string {
+	contentLines := strings.Split(contentBox, "\n")
+	boxHeight := len(contentLines)
+	boxWidth := lipgloss.Width(contentBox)
+
+	// Get the matrix rain background
+	matrixBg := m.matrix.View()
+	matrixLines := strings.Split(matrixBg, "\n")
+
+	// Calculate position to center the content box
+	startY := (m.height - boxHeight) / 2
+	startX := (m.width - boxWidth) / 2
+
+	if startY < 0 {
+		startY = 0
+	}
+	if startX < 0 {
+		startX = 0
+	}
+
+	// Build result by replacing matrix lines with content box lines where needed
+	var result strings.Builder
+	for y := 0; y < m.height && y < len(matrixLines); y++ {
+		if y >= startY && y < startY+boxHeight {
+			// This line should show the content box
+			contentIdx := y - startY
+			if contentIdx < len(contentLines) {
+				leftPad := strings.Repeat(" ", startX)
+				result.WriteString(leftPad)
+				result.WriteString(contentLines[contentIdx])
+			}
+		} else {
+			// Show matrix rain
+			result.WriteString(matrixLines[y])
+		}
+		if y < m.height-1 {
+			result.WriteString("\n")
+		}
+	}
+
+	return result.String()
 }
 
 func (m model) renderComponentListScreen() string {
+	// Box style for the component list - Charm pink theme
+	boxStyle := lipgloss.NewStyle().
+		Border(lipgloss.DoubleBorder()).
+		BorderForeground(lipgloss.Color("#FF06B7")).
+		Background(lipgloss.Color("#0a0a0a")).
+		Padding(1, 2)
+
 	titleStyle := lipgloss.NewStyle().
 		Bold(true).
-		Foreground(lipgloss.Color("#FF06B7")).
-		Background(lipgloss.Color("#1a1a1a")).
-		Padding(1, 2).
-		MarginBottom(2)
+		Foreground(lipgloss.Color("#FF06B7"))
 
 	itemStyle := lipgloss.NewStyle().
-		PaddingLeft(2)
+		Foreground(lipgloss.Color("#CC0499"))
 
 	selectedStyle := lipgloss.NewStyle().
-		Foreground(lipgloss.Color("#FF06B7")).
-		Bold(true).
-		PaddingLeft(2)
+		Foreground(lipgloss.Color("#FFFFFF")).
+		Background(lipgloss.Color("#660055")).
+		Bold(true)
 
 	descStyle := lipgloss.NewStyle().
-		Foreground(lipgloss.Color("#626262")).
-		PaddingLeft(4)
+		Foreground(lipgloss.Color("#AA0388")).
+		Italic(true)
 
 	helpStyle := lipgloss.NewStyle().
-		Foreground(lipgloss.Color("#626262")).
-		MarginTop(2)
+		Foreground(lipgloss.Color("#77025D"))
 
 	lib := m.getSelectedLibrary()
 	if lib == nil {
 		return "Library not found"
 	}
 
-	var s string
-	s += titleStyle.Render(fmt.Sprintf("📦 %s Components", lib.name))
-	s += "\n\n"
+	var content strings.Builder
+	content.WriteString(titleStyle.Render(fmt.Sprintf("  ╔═══════════════════════════════════╗")))
+	content.WriteString("\n")
+	content.WriteString(titleStyle.Render(fmt.Sprintf("  ║  %s Components                    ", lib.name)[:41] + "║"))
+	content.WriteString("\n")
+	content.WriteString(titleStyle.Render(fmt.Sprintf("  ╚═══════════════════════════════════╝")))
+	content.WriteString("\n\n")
 
 	for i, comp := range lib.components {
-		cursor := " "
-		style := itemStyle
 		if m.cursor == i {
-			cursor = "→"
-			style = selectedStyle
+			content.WriteString(selectedStyle.Render(fmt.Sprintf("  ▶ %-34s", comp.name)))
+			content.WriteString("\n")
+			content.WriteString(descStyle.Render(fmt.Sprintf("      %-32s", comp.description)))
+		} else {
+			content.WriteString(itemStyle.Render(fmt.Sprintf("    %-34s", comp.name)))
 		}
-		s += fmt.Sprintf("%s %s\n", cursor, style.Render(comp.name))
-		if m.cursor == i {
-			s += descStyle.Render(comp.description) + "\n"
-		}
-		s += "\n"
+		content.WriteString("\n")
 	}
 
-	s += helpStyle.Render("↑/↓: navigate • enter: view demo • b: back • q: quit")
+	content.WriteString("\n")
+	content.WriteString(helpStyle.Render("  ↑/↓: navigate • enter: demo • b: back • q: quit"))
 
-	return lipgloss.NewStyle().
-		Width(m.width).
-		Height(m.height).
-		AlignHorizontal(lipgloss.Center).
-		AlignVertical(lipgloss.Center).
-		Render(s)
+	contentBox := boxStyle.Render(content.String())
+	return m.renderWithMatrixBackground(contentBox)
 }
 
 func (m model) renderComponentDemoScreen() string {
+	// Box style for demo screen - Charm pink theme
+	boxStyle := lipgloss.NewStyle().
+		Border(lipgloss.DoubleBorder()).
+		BorderForeground(lipgloss.Color("#FF06B7")).
+		Background(lipgloss.Color("#0a0a0a")).
+		Padding(1, 2)
+
 	titleStyle := lipgloss.NewStyle().
 		Bold(true).
-		Foreground(lipgloss.Color("#FF06B7")).
-		Background(lipgloss.Color("#1a1a1a")).
-		Padding(1, 2).
-		MarginBottom(1)
+		Foreground(lipgloss.Color("#FF06B7"))
 
 	helpStyle := lipgloss.NewStyle().
-		Foreground(lipgloss.Color("#626262")).
-		MarginTop(1)
+		Foreground(lipgloss.Color("#77025D"))
 
-	var s string
-	s += titleStyle.Render(fmt.Sprintf("✨ %s Demo", m.selectedComp))
-	s += "\n\n"
+	var content strings.Builder
+
+	// Title
+	title := fmt.Sprintf("  ══════ %s Demo ══════  ", m.selectedComp)
+	content.WriteString(titleStyle.Render(title))
+	content.WriteString("\n\n")
 
 	// Use active demo's View() if available
 	if m.activeDemo != nil {
-		s += m.activeDemo.View()
+		content.WriteString(m.activeDemo.View())
 	} else {
-		// Fallback to static demos (Bubble Tea, Lip Gloss)
-		contentStyle := lipgloss.NewStyle().
-			Border(lipgloss.RoundedBorder()).
-			BorderForeground(lipgloss.Color("#FF06B7")).
-			Padding(2).
-			Width(60)
-		s += contentStyle.Render(m.renderDemo())
+		// Fallback to static demos
+		content.WriteString(m.renderDemo())
 	}
 
-	s += "\n\n"
-	s += helpStyle.Render("b: back • q: quit")
+	content.WriteString("\n\n")
+	content.WriteString(helpStyle.Render("  b: back • q: quit"))
 
-	return lipgloss.NewStyle().
-		Width(m.width).
-		Height(m.height).
-		AlignHorizontal(lipgloss.Center).
-		AlignVertical(lipgloss.Center).
-		Render(s)
+	contentBox := boxStyle.Render(content.String())
+	return m.renderWithMatrixBackground(contentBox)
 }
 
 func (m model) renderDemo() string {
